@@ -35,13 +35,14 @@
   h1.appendChild(document.createTextNode('Token Launch '));
   var acc = el('span', 'accent', 'Radar');
   h1.appendChild(acc);
-  h1.appendChild(document.createTextNode(' v2'));
+  h1.appendChild(document.createTextNode(' ' + D.model_version.replace('radar-', 'v')));
   hero.appendChild(h1);
   hero.appendChild(el('p', null,
     'Pre-token protocols ranked by what their token would be worth if it launched today. ' +
     'Each value is priced from comparable sales inside the snapshot itself: the median market-cap ' +
     'per TVL dollar that already-listed tokens in the same category actually trade at, adjusted ' +
-    'for 7-day growth, survival time and chain breadth. No outside data, no hand-picked names.'));
+    'for 7-day momentum, survival time, chain breadth and a size-confidence discount for the ' +
+    'smallest protocols. No outside data, no hand-picked names.'));
   var stats = el('div', 'stats');
   [
     [String(D.board_size), 'protocols ranked'],
@@ -63,15 +64,37 @@
   how.appendChild(el('h2', null, 'How a value is made'));
   var hp = el('p');
   hp.innerHTML =
-    'implied = TVL x <b>category multiple</b> x <b>growth</b> x <b>maturity</b> x <b>breadth</b>. ' +
+    'implied = TVL x <b>category multiple</b> x <b>momentum</b> x <b>maturity</b> x <b>breadth</b> x <b>size</b>. ' +
     'The category multiple is the median market-cap/TVL of listed tokens in that category, shrunk ' +
-    'toward the overall median when a category has few listings, so one outlier cannot set a price. ' +
-    'Growth uses the 7-day TVL change clamped to -50%..+100% at a 0.35 weight. Maturity rises from ' +
-    '0.75 to 1.10 across three years of being tracked. Breadth adds 3% per extra chain, capped at ' +
-    '1.15. Beside each value sits a launch probability (size, survival, momentum) and the expected ' +
-    'value it implies; the probability informs, it never reorders the board.';
+    'toward the overall median when a category has few listings, so one outlier cannot set a price; ' +
+    'the price list below also shows each category\'s interquartile range, so thin agreement is visible. ' +
+    'Momentum is the 7-day TVL change passed through a smooth squash, p / (1 + |p| / 80), at a 0.35 ' +
+    'weight: a +100% week and a +4,448% week no longer read as the same signal, and one freak week ' +
+    'still cannot dominate a price. Maturity rises from 0.75 to 1.10 across three years of being ' +
+    'tracked. Breadth adds 3% per extra chain, capped at 1.15. Size runs from 0.90 at the snapshot ' +
+    'floor to 1.00 at $1B of TVL: the smallest launches rest on the thinnest evidence, and the model ' +
+    'charges a little for that doubt. Beside each value sits a launch probability (size, survival, ' +
+    'momentum) and the expected value it implies; the probability informs, it never reorders the board.';
   how.appendChild(hp);
   main.appendChild(how);
+
+  // ---------- movers strip ----------
+  var withMove = D.rows.filter(function (r) { return r.change_7d !== null; });
+  var gainers = withMove.slice().sort(function (a, b) { return b.change_7d - a.change_7d; }).slice(0, 5);
+  var losers = withMove.slice().sort(function (a, b) { return a.change_7d - b.change_7d; }).slice(0, 5);
+  var movers = el('section', 'panel');
+  movers.appendChild(el('h2', null, 'This week on the board: biggest 7-day TVL moves'));
+  var mrow = el('div', 'movers');
+  function moverChip(r, cls) {
+    var b = el('button', 'mover ' + cls, r.name + '  ' + pct(r.change_7d) + '  ·  #' + r.rank);
+    b.addEventListener('click', function () { state.selected = r.slug; render(); renderDetail(r, true); });
+    return b;
+  }
+  gainers.forEach(function (r) { mrow.appendChild(moverChip(r, 'up')); });
+  losers.forEach(function (r) { mrow.appendChild(moverChip(r, 'down')); });
+  movers.appendChild(mrow);
+  movers.appendChild(el('p', 'cat', 'Momentum feeds the model through the squash above, so these moves nudge values rather than decide them. Click a name for its detail view.'));
+  main.appendChild(movers);
 
   // ---------- controls ----------
   var cats = [];
@@ -199,9 +222,10 @@
       [money(r.implied_value_usd), 'implied launch value'],
       [money(r.tvl_usd), 'TVL in snapshot'],
       [r.category_multiple.toFixed(3) + 'x', 'category multiple from ' + r.category_comps + ' listed comps'],
-      ['x' + r.growth_multiplier.toFixed(3), 'growth multiplier (7d ' + pct(r.change_7d) + ')'],
+      ['x' + r.growth_multiplier.toFixed(3), 'momentum multiplier (7d ' + pct(r.change_7d) + ', squashed)'],
       ['x' + r.maturity_multiplier.toFixed(3), 'maturity multiplier'],
       ['x' + r.breadth_multiplier.toFixed(3), 'breadth multiplier (' + r.chains.length + ' chains)'],
+      ['x' + r.size_multiplier.toFixed(3), 'size-confidence multiplier'],
       [r.launch_probability_p100 + '%', 'launch probability estimate'],
       [money(r.expected_value_usd), 'expected value (implied x probability)']
     ].forEach(function (pair) {
@@ -230,7 +254,8 @@
   D.multiples.slice(0, 18).forEach(function (m) {
     var box = el('div', 'm');
     box.appendChild(el('b', null, m.category + '  ' + m.multiple.toFixed(2) + 'x'));
-    box.appendChild(el('span', null, m.comps + ' listed comps · raw median ' + m.median_ratio.toFixed(3) + 'x'));
+    box.appendChild(el('span', null, m.comps + ' listed comps · raw median ' + m.median_ratio.toFixed(3) + 'x' +
+      (m.p25_ratio !== undefined ? ' · middle half ' + m.p25_ratio.toFixed(2) + 'x to ' + m.p75_ratio.toFixed(2) + 'x' : '')));
     grid.appendChild(box);
   });
   mult.appendChild(grid);

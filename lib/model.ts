@@ -1,4 +1,5 @@
-// Token Launch Radar, model v2: comparable-sales valuation for protocols that have no token yet.
+// Token Launch Radar, model v3 (radar-3): comparable-sales valuation for protocols that have
+// no token yet.
 //
 // Where v1 priced every protocol at one flat 0.25 x TVL, this model asks what the market itself
 // pays for a token in the same line of business. The snapshot already contains the answer: every
@@ -14,11 +15,22 @@
 //                  Each comp's ratio is winsorised at 1.50 first and the prior is heavy, because
 //                  a thin category can hold a single miscategorised outlier (the snapshot's one
 //                  listed Risk Curators comp trades near 3x TVL) and one sale must not be allowed
-//                  to price a whole category at several times its TVL.
-//   growthMult   = 1 + clamp(change_7d, -50, 100) / 100 x 0.35
+//                  to price a whole category at several times its TVL. The table also carries
+//                  each category's interquartile range, so a reader can see how much the listed
+//                  comps agree with each other before trusting the median.
+//   momentum     = the 7-day TVL change, squashed smoothly instead of clamped: m(p) =
+//                  p / (1 + |p| / 80). v2's hard clamp treated a protocol up 100% in a week and
+//                  one up 4,448% as the same signal, and a -50% week the same as -73%. The
+//                  squash keeps every real difference visible while one freak week still
+//                  cannot dominate a valuation: +100% reads as +44, +4,448% as +79, -73% as -38.
+//   growthMult   = 1 + momentum / 100 x 0.35
 //   maturityMult = 0.75 + 0.35 x min(age_days, 1095) / 1095     (unknown age counts as 365)
 //   breadthMult  = 1 + 0.03 x (number of chains - 1), capped at 1.15
-//   implied      = round(TVL x catMultiple x growthMult x maturityMult x breadthMult), min 1
+//   sizeMult     = 0.90 at the snapshot's $5M floor, rising on a log scale to 1.00 at $1B of
+//                  TVL. A launch price for the smallest protocol on the board rests on the
+//                  thinnest evidence, and the market pays for certainty; the discount is the
+//                  price of that doubt, kept small enough never to bury a genuine riser.
+//   implied      = round(TVL x catMultiple x growthMult x maturityMult x breadthMult x sizeMult), min 1
 //
 // The board is the watchlist in full, plus the 160 strongest pre-token protocols below the floor
 // ranked by this same implied value, so the early section is chosen by value and not by size
@@ -49,7 +61,7 @@ export interface Snapshot {
 }
 
 /** The model's version label: the dashboard names it and the board rows carry it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries. */
 export const EARLY_ROWS = 160;
@@ -62,6 +74,8 @@ export interface CategoryMultiple {
   category: string;
   comps: number;
   median_ratio: number;
+  p25_ratio: number;
+  p75_ratio: number;
   multiple: number;
 }
 
@@ -77,13 +91,41 @@ const RATIO_CAP = 1.5;
 const MULT_FLOOR = 0.02;
 const MULT_CAP = 1.5;
 const GROWTH_WEIGHT = 0.35;
-const GROWTH_FLOOR = -50;
-const GROWTH_CAP = 100;
+/** The momentum squash's knee: a 7-day move of this size keeps about half its face value. */
+const MOMENTUM_KNEE = 80;
+/** The size multiplier's span: 0.90 at the snapshot floor, 1.00 at SIZE_FULL_TVL. */
+const SIZE_FLOOR_MULT = 0.9;
+const SIZE_FULL_TVL = 1_000_000_000;
 
 function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** A percentile of a pre-sorted array by linear interpolation; 0 for an empty array. */
+function percentile(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  const at = (sorted.length - 1) * q;
+  const lo = Math.floor(at);
+  const hi = Math.ceil(at);
+  return lo === hi ? sorted[lo]! : sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (at - lo);
+}
+
+/**
+ * The momentum squash: a 7-day percentage move compressed so extremes keep their order but lose
+ * their leverage. Monotonic, smooth, and bounded by +/-MOMENTUM_KNEE as the input runs away.
+ */
+export function momentumSquash(pct: number): number {
+  return pct / (1 + Math.abs(pct) / MOMENTUM_KNEE);
+}
+
+/** The size multiplier for one TVL: log-linear from the snapshot floor to $1B, then flat. */
+export function sizeMultiplier(tvl: number, floor: number): number {
+  const lo = Math.log10(Math.max(floor, 1));
+  const hi = Math.log10(SIZE_FULL_TVL);
+  const t = Math.min(1, Math.max(0, (Math.log10(Math.max(tvl, 1)) - lo) / (hi - lo)));
+  return SIZE_FLOOR_MULT + (1 - SIZE_FLOOR_MULT) * t;
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
@@ -110,11 +152,14 @@ export function categoryMultiples(snapshot: Snapshot): MultipleTable {
   const rows: CategoryMultiple[] = [];
   for (const [category, ratios] of ratiosByCategory) {
     const med = median(ratios);
+    const sorted = [...ratios].sort((a, b) => a - b);
     const shrunk = (ratios.length * med + PRIOR_COMPS * overall) / (ratios.length + PRIOR_COMPS);
     const entry: CategoryMultiple = {
       category,
       comps: ratios.length,
       median_ratio: round4(med),
+      p25_ratio: round4(percentile(sorted, 0.25)),
+      p75_ratio: round4(percentile(sorted, 0.75)),
       multiple: round4(Math.min(MULT_CAP, Math.max(MULT_FLOOR, shrunk))),
     };
     byCategory.set(category, entry);
@@ -146,9 +191,11 @@ export interface ScoredValue {
   multiple: number;
   comps: number;
   growthPct: number;
+  momentumPct: number;
   growthMult: number;
   maturityMult: number;
   breadthMult: number;
+  sizeMult: number;
   age: number | null;
   launchP100: number;
 }
@@ -158,22 +205,24 @@ export interface ScoredValue {
  * estimate (size, survival time and 7-day momentum), published beside the value so a reader can
  * discount the headline number themselves; it never reorders the board.
  */
-export function impliedValue(p: SnapshotProtocol, asOf: string, table: MultipleTable): ScoredValue {
+export function impliedValue(p: SnapshotProtocol, asOf: string, table: MultipleTable, floorUsd: number): ScoredValue {
   const age = ageDays(asOf, p.listed_at);
   const comp = table.byCategory.get(p.category ?? 'Uncategorised');
   const multiple = comp === undefined ? table.overall : comp.multiple;
   const comps = comp === undefined ? 0 : comp.comps;
-  const growthPct = Math.min(GROWTH_CAP, Math.max(GROWTH_FLOOR, finite(p.change_7d, 0)));
-  const growthMult = 1 + (growthPct / 100) * GROWTH_WEIGHT;
+  const growthPct = finite(p.change_7d, 0);
+  const momentumPct = momentumSquash(growthPct);
+  const growthMult = 1 + (momentumPct / 100) * GROWTH_WEIGHT;
   const ageForModel = age ?? 365;
   const maturityMult = 0.75 + 0.35 * (Math.min(Math.max(ageForModel, 0), 1095) / 1095);
   const breadthMult = Math.min(1.15, 1 + 0.03 * Math.max(0, p.chains.length - 1));
-  const implied = Math.max(1, Math.round(p.tvl_usd * multiple * growthMult * maturityMult * breadthMult));
+  const sizeMult = sizeMultiplier(p.tvl_usd, floorUsd);
+  const implied = Math.max(1, Math.round(p.tvl_usd * multiple * growthMult * maturityMult * breadthMult * sizeMult));
   const sizeScore = Math.min(30, Math.max(0, (Math.log10(Math.max(p.tvl_usd, 1)) - 6.7) * 18));
   const survivalScore = Math.min(25, (Math.min(ageForModel, 1095) / 1095) * 25);
-  const momentumScore = Math.max(-8, Math.min(12, growthPct * 0.24));
+  const momentumScore = Math.max(-8, Math.min(12, momentumPct * 0.24));
   const launchP100 = Math.max(3, Math.min(92, Math.round(28 + sizeScore + survivalScore + momentumScore)));
-  return { implied, multiple, comps, growthPct, growthMult, maturityMult, breadthMult, age, launchP100 };
+  return { implied, multiple, comps, growthPct, momentumPct, growthMult, maturityMult, breadthMult, sizeMult, age, launchP100 };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -211,9 +260,11 @@ export interface BoardRow {
     category_multiple: number;
     category_comps: number;
     growth_pct: number;
+    momentum_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
     breadth_multiplier: number;
+    size_multiplier: number;
     age_days: number | null;
   };
   farm_steps: string[];
@@ -238,6 +289,7 @@ export interface RadarRow {
   growth_multiplier: number;
   maturity_multiplier: number;
   breadth_multiplier: number;
+  size_multiplier: number;
   watchlist: boolean;
   farm_steps: string[];
 }
@@ -348,8 +400,19 @@ function coreAction(p: SnapshotProtocol, band: { low: number; high: number }): s
   return `Deposit ${size} into ${p.name} on ${chain} through its main product flow, complete one full use cycle (in, one action, out only at the end), and keep the position open.`;
 }
 
+/** The plan's second touch: another chain when there is one, a deeper same-chain touch when not. */
+function secondTouch(p: SnapshotProtocol, band: { low: number; high: number }): string {
+  const small = money(Math.max(50, Math.round(band.low / 2)));
+  if (p.chains.length > 1) {
+    const second = p.chains[1]!;
+    return `In week two, add a second-chain touch: bridge ${small} to ${second} and repeat ${p.name}'s core action there at the small size, then leave that position open too. Multi-chain protocols read a wallet active on two of their chains as a real user of the whole product, not a one-chain tourist. Cost: one bridge fee plus ${gasCost(second)}. Time: 25 minutes.`;
+  }
+  const chain = chainOf(p);
+  return `In week two, deepen the same-chain footprint instead: add a second, smaller position of ${small} in a different ${p.name} market or pool on ${chain} than the first one used, so the wallet shows range inside the product rather than one repeated click. Cost: ${gasCost(chain)}. Time: 20 minutes.`;
+}
+
 /**
- * One protocol's farm plan: five steps, each 20 to 600 characters, built from that protocol's own
+ * One protocol's farm plan: six steps, each 20 to 600 characters, built from that protocol's own
  * category, chains, TVL tier and 7-day trend. One wallet, real usage, sized so the plan can be
  * followed with the capital band it names; nothing here asks for a second wallet or fake volume.
  */
@@ -362,8 +425,9 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, implied: numb
   const steps = [
     `Set up one dedicated wallet for ${p.name}: fund it on ${chain} with the gas token plus ${money(band.low)} to ${money(band.high)} of working capital, reach the app only from the protocol's official site or its DefiLlama page, and keep the seed phrase offline. Cost: ${gasCost(chain)} to start. Time: 20 minutes.`,
     `${coreAction(p, band)} ${p.name} runs on ${chainList}; its TVL is ${money(p.tvl_usd)} and ${trend}, which is the size and momentum this position is sized for. Cost: the capital above plus ${gasCost(chain)}; ${gasNote(chain)}. Time: 30 minutes.`,
+    secondTouch(p, band),
     `Repeat one real action on ${p.name} every week for ${weeks} weeks: a deposit, a repayment, a swap or a harvest, never the same minute each week and never wash volume. Log every transaction hash and date in a farm diary. Cost: ${gasCost(chain)} a week at most. Time: 10 minutes a week.`,
-    `Once a month, recheck the position against this radar: ${p.name}'s implied launch value here is ${money(implied)}; if its TVL falls by half or its team announces a token with a snapshot already taken, stop adding and keep only the open position. Cost: nothing. Time: 10 minutes a month.`,
+    `Once a month, recheck the position against this radar: ${p.name}'s implied launch value here is ${money(implied)}; if its TVL falls by half or its team announces a token with a snapshot already taken, stop adding and keep only the open position. In the same pass, revoke any token approvals ${p.name} no longer needs. Cost: nothing. Time: 15 minutes a month.`,
     `Claim readiness: follow only ${p.name}'s official announcements, and if a token or points programme launches, claim only from the link the protocol itself publishes, never from a search ad or a DM, and never pay a fee to unlock a claim. Cost: claim gas only, a few dollars at most. Time: 15 minutes.`,
   ];
   return steps.map((s) => (s.length > 600 ? `${s.slice(0, 596)}...` : s));
@@ -380,11 +444,11 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
   }
   const scoredAll = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .map((p) => ({ p, score: impliedValue(p, snapshot.as_of, table) }))
+    .map((p) => ({ p, score: impliedValue(p, snapshot.as_of, table, snapshot.floor_usd) }))
     .sort((a, b) => b.score.implied - a.score.implied || (a.p.slug < b.p.slug ? -1 : 1))
     .slice(0, EARLY_ROWS);
   for (const s of scoredAll) chosen.set(s.p.slug, s.p);
-  const scored = [...chosen.values()].map((p) => ({ p, score: impliedValue(p, snapshot.as_of, table) }));
+  const scored = [...chosen.values()].map((p) => ({ p, score: impliedValue(p, snapshot.as_of, table, snapshot.floor_usd) }));
   scored.sort((a, b) => b.score.implied - a.score.implied || (a.p.slug < b.p.slug ? -1 : 1));
   let previous = Number.POSITIVE_INFINITY;
   return scored.map((s, i) => {
@@ -412,9 +476,11 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
         category_multiple: s.score.multiple,
         category_comps: s.score.comps,
         growth_pct: s.score.growthPct,
+        momentum_pct: round4(s.score.momentumPct),
         growth_multiplier: round4(s.score.growthMult),
         maturity_multiplier: round4(s.score.maturityMult),
         breadth_multiplier: round4(s.score.breadthMult),
+        size_multiplier: round4(s.score.sizeMult),
         age_days: s.score.age,
       },
       farm_steps: farmSteps(s.p, s.score.age, implied),
@@ -459,6 +525,7 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     breadth_multiplier: row.model.breadth_multiplier,
+    size_multiplier: row.model.size_multiplier,
     watchlist: watchlist.has(row.slug),
     farm_steps: row.farm_steps,
   };

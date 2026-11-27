@@ -73,3 +73,10 @@ tbody tr.selected { background: var(--panel); outline: 1px solid var(--signal); 
 footer { color: var(--muted); font-size: 13px; margin-top: 24px; border-top: 1px solid var(--line); padding-top: 12px; }
 .count { color: var(--muted); margin: 6px 0; }
 button.more { background: var(--panel); color: var(--signal); border: 1px solid var(--signal); border-radius: 8px; padding: 8px 16px; cursor: pointer; font-size: 14px; }
+
+/* radar-3: movers strip */
+.movers { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 6px; }
+.mover { font: inherit; font-size: 13px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line, #2a3f4d); background: transparent; color: inherit; cursor: pointer; }
+.mover:hover { border-color: currentColor; }
+.mover.up { color: #4ade80; }
+.mover.down { color: #f87171; }

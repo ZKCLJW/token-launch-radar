@@ -1,11 +1,11 @@
-// Token Launch Radar v2, a token-radar-01 entry (Node 22, standard library only).
+// Token Launch Radar v3, a token-radar-01 entry (Node 22, standard library only).
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores every
 // pre-token protocol with the comparable-sales model in lib/model.ts (category market-cap/TVL
-// multiples computed from the snapshot's own listed tokens, adjusted for growth, maturity and chain
-// breadth), writes the ranked board to /output/board.json, and copies this repository's dashboard/
-// and screenshots/ to /output. Last, it writes /output/dossier.json, the summary the judge reads,
-// with the vendored make.fun library.
+// multiples computed from the snapshot's own listed tokens, adjusted for squashed 7-day momentum,
+// maturity, chain breadth and size confidence), writes the ranked board to /output/board.json, and
+// copies this repository's dashboard/ and screenshots/ to /output. Last, it writes
+// /output/dossier.json, the summary the judge reads, with the vendored make.fun library.
 //
 // The dashboard is a static page, no framework and no network: dashboard/index.html, dashboard/app.css
 // and dashboard/app.js read /output/data.js, which this program writes from the same board, so the
